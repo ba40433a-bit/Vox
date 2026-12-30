@@ -131,6 +131,7 @@ fun isWhisperModelValid(file: File): Boolean =
     runCatching { whisperModelSha256(file) == whisperModelExpectedSha256 }.getOrDefault(false)
 
 val ensureWhisperModel by tasks.registering {
+  notCompatibleWithConfigurationCache("Restores Whisper model asset at execution time")
   outputs.file(whisperModelAsset)
   outputs.upToDateWhen { isWhisperModelValid(whisperModelAsset) }
 
