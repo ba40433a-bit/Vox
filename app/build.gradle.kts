@@ -1,3 +1,11 @@
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
 plugins {
   alias(libs.plugins.android.application)
 }
@@ -105,8 +113,8 @@ val whisperModelExpectedSha256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf2
 val whisperModelPinnedUrl =
   "https://huggingface.co/ggerganov/whisper.cpp/resolve/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-base-q5_1.bin"
 
-fun whisperModelSha256(file: java.io.File): String {
-  val digest = java.security.MessageDigest.getInstance("SHA-256")
+fun whisperModelSha256(file: File): String {
+  val digest = MessageDigest.getInstance("SHA-256")
   file.inputStream().buffered().use { input ->
     val buffer = ByteArray(1024 * 1024)
     while (true) {
@@ -118,7 +126,7 @@ fun whisperModelSha256(file: java.io.File): String {
   return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
-fun isWhisperModelValid(file: java.io.File): Boolean =
+fun isWhisperModelValid(file: File): Boolean =
   file.isFile && file.length() == whisperModelExpectedSize &&
     runCatching { whisperModelSha256(file) == whisperModelExpectedSha256 }.getOrDefault(false)
 
@@ -136,11 +144,11 @@ val ensureWhisperModel by tasks.registering {
     if (!parent.isDirectory && !parent.mkdirs()) {
       throw GradleException("Cannot create Whisper model asset directory: $parent")
     }
-    val temporary = java.io.File(parent, whisperModelAsset.name + ".download")
+    val temporary = File(parent, whisperModelAsset.name + ".download")
     temporary.delete()
     var downloadFailure: Exception? = null
     for (attempt in 1..3) {
-      val connection = (java.net.URL(whisperModelPinnedUrl).openConnection() as java.net.HttpURLConnection).apply {
+      val connection = (URL(whisperModelPinnedUrl).openConnection() as HttpURLConnection).apply {
         connectTimeout = 20_000
         readTimeout = 600_000
         instanceFollowRedirects = true
@@ -184,15 +192,15 @@ val ensureWhisperModel by tasks.registering {
     }
 
     try {
-      java.nio.file.Files.move(
+      Files.move(
         temporary.toPath(), whisperModelAsset.toPath(),
-        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-        java.nio.file.StandardCopyOption.ATOMIC_MOVE
+        StandardCopyOption.REPLACE_EXISTING,
+        StandardCopyOption.ATOMIC_MOVE
       )
-    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-      java.nio.file.Files.move(
+    } catch (_: AtomicMoveNotSupportedException) {
+      Files.move(
         temporary.toPath(), whisperModelAsset.toPath(),
-        java.nio.file.StandardCopyOption.REPLACE_EXISTING
+        StandardCopyOption.REPLACE_EXISTING
       )
     }
     logger.lifecycle("PASS: Restored and SHA-256 verified the pinned offline Whisper model asset.")
