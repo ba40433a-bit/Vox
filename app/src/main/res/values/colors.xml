@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="vox_background">#FFF8F9FA</color>
+    <color name="vox_surface">#FFFFFFFF</color>
+    <color name="vox_royal_blue">#FF2563EB</color>
+    <color name="vox_emerald_green">#FF16A34A</color>
+    <color name="vox_soft_green_bg">#FFE6F7ED</color>
+    <color name="vox_text_primary">#FF111827</color>
+    <color name="vox_text_secondary">#FF6B7280</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

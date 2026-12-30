@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Vox</string>
+    <string name="notification_channel_name">Offline Voice Service</string>
+    <string name="notification_channel_description">Keeps offline wake-word detection active in the background</string>
+    <string name="notification_title">Vox</string>
+    <string name="notification_text_listening">Listening for wake phrase offline…</string>
+    <string name="notification_text_paused">Wake detection paused</string>
+    <string name="notification_text_not_calibrated">Wake engine idle (calibration pending)</string>
+    <string name="notification_text_continuous">Continuous voice session active — say \"Off Vox\" to stop</string>
+    <string name="notification_action_pause">Pause</string>
+    <string name="notification_action_resume">Resume</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="accessibility_service_label">Vox UI Control</string>
+    <string name="accessibility_service_summary">Offline voice-operated screen navigation and controls</string>
+    <string name="accessibility_service_description">Lets Vox perform user-requested taps, text entry, scrolling, gestures, and navigation across apps completely offline. Never reads password fields, never bypasses the lock screen, and never sends data off your device.</string>
+    <string name="splash_subtitle">Offline System Service</string>
+    <string name="splash_ready">Ready Offline</string>
+    <string name="badge_system_service">SYSTEM SERVICE</string>
+    <string name="cd_open_settings">Open Voice Command Settings</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_waveform">Voice activity waveform</string>
+    <string name="cd_speak_command">Listen for voice command</string>
+    <string name="cd_stop_listening">Stop listening</string>
+    <string name="cd_clear_history">Clear command history</string>
+    <string name="cd_command_executed">Command executed</string>
+    <string name="cd_test_voice">Test voice reply</string>
+</resources>

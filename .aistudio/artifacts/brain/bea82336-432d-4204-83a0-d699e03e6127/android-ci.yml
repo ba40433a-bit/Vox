@@ -1,0 +1,529 @@
+name: Vox Android CI
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build Unsigned Release APK & AAB, Debug APK, JVM & Native Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK, NDK 28.2.13676358 & CMake 3.22.1
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >
+            platform-tools
+            platforms;android-37.0
+            build-tools;37.0.0
+            ndk;28.2.13676358
+            cmake;3.22.1
+
+      - name: Configure Gradle wrapper & caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore pinned Whisper model before tests and packaging
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:ensureWhisperModel --no-daemon --stacktrace
+
+      - name: Verify signing safety and genuine bundled Whisper model asset
+        run: |
+          set -euo pipefail
+          UNEXPECTED_KEYSTORES="$(find . -path './.git' -prune -o -type f \( -name "*.p12" -o -name "*.jks" -o -name "*.keystore" \) ! -path "./debug.keystore" -print)"
+          if [ -n "${UNEXPECTED_KEYSTORES}" ]; then
+            echo "ERROR: Unexpected signing keystore file detected in repository:" >&2
+            printf '%s\n' "${UNEXPECTED_KEYSTORES}" >&2
+            exit 1
+          fi
+          if [ -n "${KEYSTORE_PATH:-}" ] || [ -n "${STORE_PASSWORD:-}" ] || [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "ERROR: Release signing environment variables must remain unset for unsigned CI builds." >&2
+            exit 1
+          fi
+
+          MODEL_ASSET="app/src/main/assets/models/ggml-base-q5_1.bin"
+          NOTICES_ASSET="app/src/main/assets/models/THIRD_PARTY_NOTICES.txt"
+          EXPECTED_MODEL_SIZE="59707625"
+          EXPECTED_MODEL_SHA="422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
+
+          if [ ! -f "${MODEL_ASSET}" ]; then
+            echo "ERROR: Missing genuine bundled Whisper model asset: ${MODEL_ASSET}" >&2
+            exit 1
+          fi
+          ACTUAL_MODEL_SIZE="$(wc -c < "${MODEL_ASSET}" | tr -d '[:space:]')"
+          if [ "${ACTUAL_MODEL_SIZE}" != "${EXPECTED_MODEL_SIZE}" ]; then
+            echo "ERROR: Bundled model size mismatch (${ACTUAL_MODEL_SIZE} vs ${EXPECTED_MODEL_SIZE} bytes)." >&2
+            exit 1
+          fi
+          ACTUAL_MODEL_SHA="$(sha256sum "${MODEL_ASSET}" | awk '{print $1}')"
+          if [ "${ACTUAL_MODEL_SHA}" != "${EXPECTED_MODEL_SHA}" ]; then
+            echo "ERROR: Bundled model SHA-256 mismatch (${ACTUAL_MODEL_SHA} vs ${EXPECTED_MODEL_SHA})." >&2
+            exit 1
+          fi
+          if [ ! -f "${NOTICES_ASSET}" ]; then
+            echo "ERROR: Missing third-party notices asset: ${NOTICES_ASSET}" >&2
+            exit 1
+          fi
+          echo "PASS: Release builds remain strictly unsigned and bundled ggml-base-q5_1.bin matches size/SHA-256."
+
+
+      - name: Prepare CI report directories & wrapper permissions
+        run: |
+          chmod +x gradlew
+          mkdir -p "${{ runner.temp }}/ci-reports/native-tests"
+          mkdir -p "${{ runner.temp }}/ci-reports/native-build-logs"
+          mkdir -p "${{ runner.temp }}/vox-native-host"
+          mkdir -p "${{ runner.temp }}/vox-native-ndk"
+
+      - name: Generate temporary CI debug keystore
+        run: |
+          set +x
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+          fi
+          test -f debug.keystore
+          echo "Temporary CI debug keystore ready (for debug APK only; release APK and AAB remain unsigned)."
+
+      - name: Run JVM unit tests
+        run: |
+          set -o pipefail
+          ./gradlew :app:testDebugUnitTest --stacktrace 2>&1 | tee "${{ runner.temp }}/ci-reports/jvm-tests.log"
+
+      - name: Build Debug APK, Unsigned Release APK & Unsigned Release AAB (arm64-v8a, armeabi-v7a, x86_64)
+        env:
+          KEYSTORE_PATH: ""
+          STORE_PASSWORD: ""
+          KEY_PASSWORD: ""
+        run: |
+          set -o pipefail
+          unset KEYSTORE_PATH STORE_PASSWORD KEY_PASSWORD
+          ./gradlew :app:assembleDebug :app:assembleRelease :app:bundleRelease --stacktrace 2>&1 | tee "${{ runner.temp }}/ci-reports/gradle-build.log"
+
+      - name: Collect native CMake/Ninja build logs
+        if: always()
+        run: |
+          if [ -d app/.cxx ]; then
+            find app/.cxx -type f \( -name "*.log" -o -name "build_output.txt" -o -name "build_command.txt" \) \
+              -exec cp --parents -t "${{ runner.temp }}/ci-reports/native-build-logs" {} + || true
+          fi
+
+      - name: Verify Unsigned Release APK, Unsigned Release AAB, Debug APK ABIs, Model & JNI Symbols
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          APKSIGNER="${SDK_ROOT}/build-tools/37.0.0/apksigner"
+          LLVM_NM="${SDK_ROOT}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          RELEASE_AAB="app/build/outputs/bundle/release/app-release.aab"
+          REPORT_PATH="${{ runner.temp }}/ci-reports/abi-verification.txt"
+
+          test -f "${DEBUG_APK}"
+          test -s "${DEBUG_APK}"
+          test -f "${RELEASE_APK}"
+          test -s "${RELEASE_APK}"
+          test -f "${RELEASE_AAB}"
+          test -s "${RELEASE_AAB}"
+
+          DEBUG_APK_LIST="$(unzip -Z1 "${DEBUG_APK}")"
+          RELEASE_APK_LIST="$(unzip -Z1 "${RELEASE_APK}")"
+          RELEASE_AAB_LIST="$(unzip -Z1 "${RELEASE_AAB}")"
+
+          {
+            echo "Debug APK: ${DEBUG_APK} ($(wc -c < "${DEBUG_APK}") bytes)"
+            echo "Release Unsigned APK: ${RELEASE_APK} ($(wc -c < "${RELEASE_APK}") bytes)"
+            echo "Release Unsigned AAB: ${RELEASE_AAB} ($(wc -c < "${RELEASE_AAB}") bytes)"
+            echo ""
+          } > "${REPORT_PATH}"
+
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            for SO_NAME in libvox_native.so libvox_whisper.so; do
+              TARGET="lib/${ABI}/${SO_NAME}"
+              if grep -Fxq "${TARGET}" <<< "${DEBUG_APK_LIST}"; then
+                echo "PASS [${DEBUG_APK}]: Found ${TARGET}" | tee -a "${REPORT_PATH}"
+              else
+                echo "FAIL [${DEBUG_APK}]: Missing ${TARGET}" | tee -a "${REPORT_PATH}" >&2
+                exit 1
+              fi
+              if grep -Fxq "${TARGET}" <<< "${RELEASE_APK_LIST}"; then
+                echo "PASS [${RELEASE_APK}]: Found ${TARGET}" | tee -a "${REPORT_PATH}"
+              else
+                echo "FAIL [${RELEASE_APK}]: Missing ${TARGET}" | tee -a "${REPORT_PATH}" >&2
+                exit 1
+              fi
+              AAB_TARGET="base/lib/${ABI}/${SO_NAME}"
+              if grep -Fxq "${AAB_TARGET}" <<< "${RELEASE_AAB_LIST}"; then
+                echo "PASS [${RELEASE_AAB}]: Found ${AAB_TARGET}" | tee -a "${REPORT_PATH}"
+              else
+                echo "FAIL [${RELEASE_AAB}]: Missing ${AAB_TARGET}" | tee -a "${REPORT_PATH}" >&2
+                exit 1
+              fi
+            done
+          done
+
+          if grep -Fxq "BundleConfig.pb" <<< "${RELEASE_AAB_LIST}"; then
+            echo "PASS [${RELEASE_AAB}]: Found BundleConfig.pb" | tee -a "${REPORT_PATH}"
+          else
+            echo "FAIL [${RELEASE_AAB}]: Missing BundleConfig.pb" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+
+          # Strictly verify app-release-unsigned.apk is UNSIGNED (zero META-INF signature entries).
+          if grep -Eq '^META-INF/.*\.(RSA|DSA|EC|SF)$' <<< "${RELEASE_APK_LIST}"; then
+            echo "FAIL: ${RELEASE_APK} unexpectedly contains JAR signature entries!" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          if "${APKSIGNER}" verify "${RELEASE_APK}" >/dev/null 2>&1; then
+            echo "FAIL: ${RELEASE_APK} verified as signed, expected strictly unsigned APK!" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          echo "PASS: ${RELEASE_APK} confirmed strictly UNSIGNED (ready for external Termux signing)." | tee -a "${REPORT_PATH}"
+
+          # Strictly verify app-release.aab is UNSIGNED (zero META-INF signature entries).
+          if grep -Eq '^META-INF/.*\.(RSA|DSA|EC|SF)$' <<< "${RELEASE_AAB_LIST}"; then
+            echo "FAIL: ${RELEASE_AAB} unexpectedly contains JAR signature entries!" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          JARSIGNER_OUT="$(jarsigner -verify "${RELEASE_AAB}" 2>&1 || true)"
+          if grep -Fq "jar verified." <<< "${JARSIGNER_OUT}"; then
+            echo "FAIL: ${RELEASE_AAB} verified as signed, expected strictly unsigned AAB!" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          echo "PASS: ${RELEASE_AAB} confirmed strictly UNSIGNED (ready for external Termux signing)." | tee -a "${REPORT_PATH}"
+
+          # Validate AAB bundle structure strictly using bundletool.
+          if command -v bundletool >/dev/null 2>&1; then
+            if ! bundletool validate --bundle="${RELEASE_AAB}" 2>&1 | tee -a "${REPORT_PATH}"; then
+              echo "FAIL: bundletool validate failed for ${RELEASE_AAB}" | tee -a "${REPORT_PATH}" >&2
+              exit 1
+            fi
+            echo "PASS: bundletool validate succeeded for ${RELEASE_AAB}" | tee -a "${REPORT_PATH}"
+          else
+            BUNDLETOOL_VERSION="1.18.3"
+            BUNDLETOOL_JAR="${{ runner.temp }}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+            BUNDLETOOL_TMP="${BUNDLETOOL_JAR}.tmp"
+            BUNDLETOOL_URL="https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+            echo "NOTE: bundletool not preinstalled on runner; downloading bundletool-all-${BUNDLETOOL_VERSION}.jar for strict validation." | tee -a "${REPORT_PATH}"
+            if [ ! -s "${BUNDLETOOL_JAR}" ]; then
+              if ! curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 120 -o "${BUNDLETOOL_TMP}" "${BUNDLETOOL_URL}"; then
+                rm -f "${BUNDLETOOL_TMP}"
+                echo "FAIL: Could not download bundletool-all-${BUNDLETOOL_VERSION}.jar required for AAB validation." | tee -a "${REPORT_PATH}" >&2
+                exit 1
+              fi
+              if ! unzip -tqq "${BUNDLETOOL_TMP}" >/dev/null 2>&1; then
+                rm -f "${BUNDLETOOL_TMP}"
+                echo "FAIL: Downloaded bundletool-all-${BUNDLETOOL_VERSION}.jar is corrupted or incomplete." | tee -a "${REPORT_PATH}" >&2
+                exit 1
+              fi
+              mv "${BUNDLETOOL_TMP}" "${BUNDLETOOL_JAR}"
+            fi
+            if ! java -jar "${BUNDLETOOL_JAR}" validate --bundle="${RELEASE_AAB}" 2>&1 | tee -a "${REPORT_PATH}"; then
+              echo "FAIL: bundletool validate failed for ${RELEASE_AAB}" | tee -a "${REPORT_PATH}" >&2
+              exit 1
+            fi
+            echo "PASS: bundletool validate succeeded for ${RELEASE_AAB}" | tee -a "${REPORT_PATH}"
+          fi
+
+          # Helper to count defined dynamic JNI exports safely under set -euo pipefail.
+          count_jni_symbols() {
+            local so_file="$1"
+            local symbol_prefix="$2"
+            local nm_output
+            nm_output="$("${LLVM_NM}" -D --defined-only "${so_file}")"
+            grep -c "${symbol_prefix}" <<< "${nm_output}" || [ $? -eq 1 ]
+          }
+
+          # Verify JNI symbols in extracted libvox_native.so and libvox_whisper.so across all 3 ABIs in Debug APK, Release APK, and Release AAB.
+          TMP_SO_DIR="${{ runner.temp }}/verify-so"
+          mkdir -p "${TMP_SO_DIR}"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            unzip -p "${DEBUG_APK}" "lib/${ABI}/libvox_native.so" > "${TMP_SO_DIR}/dbg_${ABI}_libvox_native.so"
+            unzip -p "${RELEASE_APK}" "lib/${ABI}/libvox_native.so" > "${TMP_SO_DIR}/apk_${ABI}_libvox_native.so"
+            unzip -p "${RELEASE_AAB}" "base/lib/${ABI}/libvox_native.so" > "${TMP_SO_DIR}/aab_${ABI}_libvox_native.so"
+            DBG_JNI_COUNT="$(count_jni_symbols "${TMP_SO_DIR}/dbg_${ABI}_libvox_native.so" "Java_com_vox_assistant_ol_VoxNativeBridge_")"
+            APK_JNI_COUNT="$(count_jni_symbols "${TMP_SO_DIR}/apk_${ABI}_libvox_native.so" "Java_com_vox_assistant_ol_VoxNativeBridge_")"
+            AAB_JNI_COUNT="$(count_jni_symbols "${TMP_SO_DIR}/aab_${ABI}_libvox_native.so" "Java_com_vox_assistant_ol_VoxNativeBridge_")"
+            echo "PASS: Exported VoxNativeBridge JNI symbols (Debug APK ${ABI}): ${DBG_JNI_COUNT}" | tee -a "${REPORT_PATH}"
+            echo "PASS: Exported VoxNativeBridge JNI symbols (Release APK ${ABI}): ${APK_JNI_COUNT}" | tee -a "${REPORT_PATH}"
+            echo "PASS: Exported VoxNativeBridge JNI symbols (Release AAB ${ABI}): ${AAB_JNI_COUNT}" | tee -a "${REPORT_PATH}"
+            if [ "${DBG_JNI_COUNT}" -lt 30 ] || [ "${APK_JNI_COUNT}" -lt 30 ] || [ "${AAB_JNI_COUNT}" -lt 30 ]; then
+              echo "FAIL: Too few exported VoxNativeBridge JNI symbols (${ABI}: DebugAPK=${DBG_JNI_COUNT}, ReleaseAPK=${APK_JNI_COUNT}, ReleaseAAB=${AAB_JNI_COUNT})" | tee -a "${REPORT_PATH}" >&2
+              exit 1
+            fi
+
+            unzip -p "${DEBUG_APK}" "lib/${ABI}/libvox_whisper.so" > "${TMP_SO_DIR}/dbg_${ABI}_libvox_whisper.so"
+            unzip -p "${RELEASE_APK}" "lib/${ABI}/libvox_whisper.so" > "${TMP_SO_DIR}/apk_${ABI}_libvox_whisper.so"
+            unzip -p "${RELEASE_AAB}" "base/lib/${ABI}/libvox_whisper.so" > "${TMP_SO_DIR}/aab_${ABI}_libvox_whisper.so"
+            DBG_WHISPER_JNI="$(count_jni_symbols "${TMP_SO_DIR}/dbg_${ABI}_libvox_whisper.so" "Java_com_vox_assistant_ol_VoxWhisperBridge_")"
+            APK_WHISPER_JNI="$(count_jni_symbols "${TMP_SO_DIR}/apk_${ABI}_libvox_whisper.so" "Java_com_vox_assistant_ol_VoxWhisperBridge_")"
+            AAB_WHISPER_JNI="$(count_jni_symbols "${TMP_SO_DIR}/aab_${ABI}_libvox_whisper.so" "Java_com_vox_assistant_ol_VoxWhisperBridge_")"
+            echo "PASS: Exported VoxWhisperBridge JNI symbols (Debug APK ${ABI}): ${DBG_WHISPER_JNI}" | tee -a "${REPORT_PATH}"
+            echo "PASS: Exported VoxWhisperBridge JNI symbols (Release APK ${ABI}): ${APK_WHISPER_JNI}" | tee -a "${REPORT_PATH}"
+            echo "PASS: Exported VoxWhisperBridge JNI symbols (Release AAB ${ABI}): ${AAB_WHISPER_JNI}" | tee -a "${REPORT_PATH}"
+            if [ "${DBG_WHISPER_JNI}" -lt 6 ] || [ "${APK_WHISPER_JNI}" -lt 6 ] || [ "${AAB_WHISPER_JNI}" -lt 6 ]; then
+              echo "FAIL: Too few exported VoxWhisperBridge JNI symbols (${ABI}: DebugAPK=${DBG_WHISPER_JNI}, ReleaseAPK=${APK_WHISPER_JNI}, ReleaseAAB=${AAB_WHISPER_JNI})" | tee -a "${REPORT_PATH}" >&2
+              exit 1
+            fi
+          done
+
+          # Verify bundled Whisper multilingual model asset & MIT license notice in Debug APK, Release APK, and Release AAB.
+          EXPECTED_MODEL_SHA="422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
+          DBG_MODEL_SHA="$(unzip -p "${DEBUG_APK}" "assets/models/ggml-base-q5_1.bin" | sha256sum | awk '{print $1}')"
+          APK_MODEL_SHA="$(unzip -p "${RELEASE_APK}" "assets/models/ggml-base-q5_1.bin" | sha256sum | awk '{print $1}')"
+          AAB_MODEL_SHA="$(unzip -p "${RELEASE_AAB}" "base/assets/models/ggml-base-q5_1.bin" | sha256sum | awk '{print $1}')"
+          if [ "${DBG_MODEL_SHA}" != "${EXPECTED_MODEL_SHA}" ] || [ "${APK_MODEL_SHA}" != "${EXPECTED_MODEL_SHA}" ] || [ "${AAB_MODEL_SHA}" != "${EXPECTED_MODEL_SHA}" ]; then
+            echo "FAIL: Bundled ggml-base-q5_1.bin SHA-256 mismatch (Debug=${DBG_MODEL_SHA}, ReleaseAPK=${APK_MODEL_SHA}, ReleaseAAB=${AAB_MODEL_SHA})" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          if ! grep -Fxq "assets/models/THIRD_PARTY_NOTICES.txt" <<< "${DEBUG_APK_LIST}"; then
+            echo "FAIL: Missing assets/models/THIRD_PARTY_NOTICES.txt in ${DEBUG_APK}" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          if ! grep -Fxq "assets/models/THIRD_PARTY_NOTICES.txt" <<< "${RELEASE_APK_LIST}"; then
+            echo "FAIL: Missing assets/models/THIRD_PARTY_NOTICES.txt in ${RELEASE_APK}" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          if ! grep -Fxq "base/assets/models/THIRD_PARTY_NOTICES.txt" <<< "${RELEASE_AAB_LIST}"; then
+            echo "FAIL: Missing base/assets/models/THIRD_PARTY_NOTICES.txt in ${RELEASE_AAB}" | tee -a "${REPORT_PATH}" >&2
+            exit 1
+          fi
+          echo "PASS: Bundled ggml-base-q5_1.bin SHA-256 and THIRD_PARTY_NOTICES.txt verified in Debug APK, Release APK, and Release AAB." | tee -a "${REPORT_PATH}"
+
+      - name: Compile and execute all 6 native C++ test suites on Ubuntu x86_64 host (VOX_STATIC_TEST_HARNESS)
+        run: |
+          set -euo pipefail
+          HOST_LOG="${{ runner.temp }}/ci-reports/native-tests/host-x86_64.log"
+          OUT_DIR="${{ runner.temp }}/vox-native-host"
+          INC="-Iapp/src/main/cpp/core -Iapp/src/main/cpp/audio -Iapp/src/main/cpp/wakeword -Iapp/src/main/cpp/stt -Iapp/src/main/cpp/utils"
+          FLAGS="-std=c++17 -O2 -Wall -Wextra -Werror=return-type -DVOX_STATIC_TEST_HARNESS"
+
+          FE_SRCS="app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/VoxAcousticFrontendTest.cpp"
+
+          WW_SRCS="app/src/main/cpp/core/VoxEngine.cpp \
+            app/src/main/cpp/audio/VoxAudioBuffer.cpp \
+            app/src/main/cpp/audio/VoxAudioCapture.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/audio/VoxVoiceActivityDetector.cpp \
+            app/src/main/cpp/audio/VoxAudioProcessor.cpp \
+            app/src/main/cpp/wakeword/VoxWakeWordFeatures.cpp \
+            app/src/main/cpp/wakeword/VoxWakeWordTemplates.cpp \
+            app/src/main/cpp/wakeword/VoxWakeWordEngine.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/VoxWakeWordEngineTest.cpp"
+
+          LOADER_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlModelLoader.cpp \
+            app/src/test/cpp/OlSttLoaderTest.cpp"
+
+          CTC_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlMathKernels.cpp \
+            app/src/main/cpp/stt/OlCtcDecoder.cpp \
+            app/src/test/cpp/OlCtcDecoderTest.cpp"
+
+          MODEL_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlModelLoader.cpp \
+            app/src/main/cpp/stt/OlMathKernels.cpp \
+            app/src/main/cpp/stt/OlGruCtcModel.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/OlSttModelTest.cpp"
+
+          PIPE_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlModelLoader.cpp \
+            app/src/main/cpp/stt/OlMathKernels.cpp \
+            app/src/main/cpp/stt/OlGruCtcModel.cpp \
+            app/src/main/cpp/stt/OlCtcDecoder.cpp \
+            app/src/main/cpp/stt/OlSttPipeline.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/OlSttPipelineTest.cpp"
+
+          g++ ${FLAGS} ${INC} ${FE_SRCS} -pthread -lm -o "${OUT_DIR}/vox_acoustic_frontend_test"
+          g++ ${FLAGS} ${INC} ${WW_SRCS} -pthread -lm -o "${OUT_DIR}/vox_wake_word_engine_test"
+          g++ ${FLAGS} ${INC} ${LOADER_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_stt_loader_test"
+          g++ ${FLAGS} ${INC} ${CTC_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_ctc_decoder_test"
+          g++ ${FLAGS} ${INC} ${MODEL_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_stt_model_test"
+          g++ ${FLAGS} ${INC} ${PIPE_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_stt_pipeline_test"
+
+          {
+            echo "=== Host x86_64: VoxAcousticFrontendTest ==="
+            "${OUT_DIR}/vox_acoustic_frontend_test"
+            echo ""
+            echo "=== Host x86_64: VoxWakeWordEngineTest ==="
+            "${OUT_DIR}/vox_wake_word_engine_test"
+            echo ""
+            echo "=== Host x86_64: OlSttLoaderTest ==="
+            "${OUT_DIR}/vox_ol_stt_loader_test"
+            echo ""
+            echo "=== Host x86_64: OlCtcDecoderTest ==="
+            "${OUT_DIR}/vox_ol_ctc_decoder_test"
+            echo ""
+            echo "=== Host x86_64: OlSttModelTest ==="
+            "${OUT_DIR}/vox_ol_stt_model_test"
+            echo ""
+            echo "=== Host x86_64: OlSttPipelineTest ==="
+            "${OUT_DIR}/vox_ol_stt_pipeline_test"
+          } 2>&1 | tee "${HOST_LOG}"
+
+          if grep -E "\[(SKIP|FAIL)\]" "${HOST_LOG}" >/dev/null; then
+            echo "FAIL: Skipped or failed native tests detected in ${HOST_LOG}!" >&2
+            exit 1
+          fi
+          echo "PASS: All 6 native test suites executed with 0 skips and 0 failures."
+
+      - name: Cross-compile all 6 native C++ test binaries for Android ABIs (NDK 28.2.13676358)
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          NDK_BIN="${SDK_ROOT}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OUT_DIR="${{ runner.temp }}/vox-native-ndk"
+          LOG_FILE="${{ runner.temp }}/ci-reports/native-tests/ndk-cross-compile.log"
+          INC="-Iapp/src/main/cpp/core -Iapp/src/main/cpp/audio -Iapp/src/main/cpp/wakeword -Iapp/src/main/cpp/stt -Iapp/src/main/cpp/utils"
+          FLAGS="-std=c++17 -O2 -Wall -Wextra -Werror=return-type -DVOX_STATIC_TEST_HARNESS -static-libstdc++"
+
+          FE_SRCS="app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/VoxAcousticFrontendTest.cpp"
+
+          WW_SRCS="app/src/main/cpp/core/VoxEngine.cpp \
+            app/src/main/cpp/audio/VoxAudioBuffer.cpp \
+            app/src/main/cpp/audio/VoxAudioCapture.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/audio/VoxVoiceActivityDetector.cpp \
+            app/src/main/cpp/audio/VoxAudioProcessor.cpp \
+            app/src/main/cpp/wakeword/VoxWakeWordFeatures.cpp \
+            app/src/main/cpp/wakeword/VoxWakeWordTemplates.cpp \
+            app/src/main/cpp/wakeword/VoxWakeWordEngine.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/VoxWakeWordEngineTest.cpp"
+
+          LOADER_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlModelLoader.cpp \
+            app/src/test/cpp/OlSttLoaderTest.cpp"
+
+          CTC_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlMathKernels.cpp \
+            app/src/main/cpp/stt/OlCtcDecoder.cpp \
+            app/src/test/cpp/OlCtcDecoderTest.cpp"
+
+          MODEL_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlModelLoader.cpp \
+            app/src/main/cpp/stt/OlMathKernels.cpp \
+            app/src/main/cpp/stt/OlGruCtcModel.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/OlSttModelTest.cpp"
+
+          PIPE_SRCS="app/src/main/cpp/stt/OlVocab.cpp \
+            app/src/main/cpp/stt/OlModelLoader.cpp \
+            app/src/main/cpp/stt/OlMathKernels.cpp \
+            app/src/main/cpp/stt/OlGruCtcModel.cpp \
+            app/src/main/cpp/stt/OlCtcDecoder.cpp \
+            app/src/main/cpp/stt/OlSttPipeline.cpp \
+            app/src/main/cpp/audio/VoxNoiseReducer.cpp \
+            app/src/main/cpp/audio/VoxAcousticFrontend.cpp \
+            app/src/main/cpp/utils/VoxNativeLogger.cpp \
+            app/src/test/cpp/OlSttPipelineTest.cpp"
+
+          {
+            echo "NDK cross-compilation only (Android ARM/Bionic binaries are not executed on Ubuntu host)."
+            for PAIR in \
+              "arm64-v8a:aarch64-linux-android24-clang++" \
+              "armeabi-v7a:armv7a-linux-androideabi24-clang++" \
+              "x86_64:x86_64-linux-android24-clang++"; do
+              ABI="${PAIR%%:*}"
+              CXX="${NDK_BIN}/${PAIR#*:}"
+              "${CXX}" ${FLAGS} ${INC} ${FE_SRCS} -pthread -lm -o "${OUT_DIR}/vox_acoustic_frontend_test_${ABI}"
+              "${CXX}" ${FLAGS} ${INC} ${WW_SRCS} -pthread -lm -o "${OUT_DIR}/vox_wake_word_engine_test_${ABI}"
+              "${CXX}" ${FLAGS} ${INC} ${LOADER_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_stt_loader_test_${ABI}"
+              "${CXX}" ${FLAGS} ${INC} ${CTC_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_ctc_decoder_test_${ABI}"
+              "${CXX}" ${FLAGS} ${INC} ${MODEL_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_stt_model_test_${ABI}"
+              "${CXX}" ${FLAGS} ${INC} ${PIPE_SRCS} -pthread -lm -o "${OUT_DIR}/vox_ol_stt_pipeline_test_${ABI}"
+              echo "PASS cross-compile (all 6 suites): ${ABI}"
+            done
+          } 2>&1 | tee "${LOG_FILE}"
+
+      - name: Remove temporary CI debug keystore
+        if: always()
+        run: rm -f debug.keystore
+
+      - name: Upload Release Unsigned APK artifact (app-release-unsigned.apk)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-release-unsigned-apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+      - name: Upload Release Unsigned AAB artifact (app-release.aab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-release-aab
+          path: app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload JVM test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-jvm-test-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+            ${{ runner.temp }}/ci-reports/jvm-tests.log
+          if-no-files-found: warn
+
+      - name: Upload native test, build & ABI verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-native-and-abi-reports
+          path: |
+            ${{ runner.temp }}/ci-reports/gradle-build.log
+            ${{ runner.temp }}/ci-reports/abi-verification.txt
+            ${{ runner.temp }}/ci-reports/native-tests/
+            ${{ runner.temp }}/ci-reports/native-build-logs/
+          if-no-files-found: warn

@@ -1,0 +1,6 @@
+{
+  "name": "Vox",
+  "description": "OL-owned offline multilingual voice assistant and Android controller with built-in Whisper speech recognition, C++17 acoustic/wake-word engine, Accessibility automation, and fail-closed speaker authorization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
